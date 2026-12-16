@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: the-klal-wire
+    runtime: docker
+    plan: starter
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: ALLOWED_ORIGINS
+        value: https://the-klal-wire.onrender.com
