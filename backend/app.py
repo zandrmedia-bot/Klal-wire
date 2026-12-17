@@ -651,7 +651,6 @@ async def scrape_loop() -> None:
         await asyncio.sleep(POLL_SECONDS)
 
 
-@asynccontextmanager
 async def keepalive_ping_loop() -> None:
     target = f"{PUBLIC_URL}/api/health"
     while True:
@@ -663,6 +662,7 @@ async def keepalive_ping_loop() -> None:
             print(f"[KEEPALIVE WARN] {exc}")
 
 
+@asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     scrape_task = asyncio.create_task(scrape_loop())
