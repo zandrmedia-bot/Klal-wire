@@ -63,9 +63,12 @@ def _db_connect():
 
 def _exec(conn, sql: str, params=()):
     if USE_POSTGRES:
-        sql = sql.replace("?", "%s")
         cur = conn.cursor()
-        cur.execute(sql, params)
+        if params:
+            sql = sql.replace("%", "%%").replace("?", "%s")
+            cur.execute(sql, params)
+        else:
+            cur.execute(sql)
         return cur
     return conn.execute(sql, params)
 
