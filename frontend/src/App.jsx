@@ -201,6 +201,10 @@ export default function App() {
   const [queueIdx, setQueueIdx] = useState(0);
   const [tickerIdx, setTickerIdx] = useState(0);
   const [toast, setToast] = useState('');
+  const [archiveTotal, setArchiveTotal] = useState(0);
+  const [archiveOffset, setArchiveOffset] = useState(0);
+  const [hasMoreStories, setHasMoreStories] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   // Ad slots state
   const [ads, setAds] = useState({
@@ -301,7 +305,7 @@ export default function App() {
   // 60-second auto-update loop
   const syncBackendStories = async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/stories`);
+      const res = await fetch(`${API_BASE}/api/stories?limit=50&offset=0`);
       if (!res.ok) return false;
       const data = await res.json();
       if (Array.isArray(data.stories) && data.stories.length > 0) {
@@ -331,12 +335,47 @@ export default function App() {
           const merged = [...cleaned, ...prev.filter(st => !seen.has(st.id))];
           return merged;
         });
+        if (typeof data.total === 'number') setArchiveTotal(data.total);
+        setHasMoreStories(Boolean(data.has_more));
+        setArchiveOffset(cleaned.length);
         return true;
       }
     } catch {
       // Fallback to local state when backend is offline
     }
     return false;
+  };
+
+
+  const handleLoadMoreStories = async () => {
+    if (loadingMore || !hasMoreStories) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/stories?limit=50&offset=${archiveOffset}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.stories) && data.stories.length > 0) {
+          const cleaned = data.stories.map(st => ({
+            ...st,
+            title: cleanText(st.title),
+            summary: cleanText(st.summary),
+            image: st.image && st.image.startsWith('/generated/') ? `${API_BASE}${st.image}` : st.image,
+            paragraphs: Array.isArray(st.paragraphs) ? st.paragraphs.map(cleanText).filter(Boolean) : [cleanText(st.summary)]
+          }));
+          setStories(prev => {
+            const seen = new Set(prev.map(st => st.id));
+            return [...prev, ...cleaned.filter(st => !seen.has(st.id))];
+          });
+          setArchiveOffset(prev => prev + cleaned.length);
+          setHasMoreStories(Boolean(data.has_more));
+          if (typeof data.total === 'number') setArchiveTotal(data.total);
+        } else {
+          setHasMoreStories(false);
+        }
+      }
+    } finally {
+      setLoadingMore(false);
+    }
   };
 
   useEffect(() => {
@@ -687,6 +726,25 @@ export default function App() {
                       </div>
                     </article>
                   ))}
+                </div>
+              )}
+
+
+              {hasMoreStories && (
+                <div className="flex flex-col items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleLoadMoreStories}
+                    disabled={loadingMore}
+                    className="px-6 py-2.5 rounded-xl bg-[#102342] text-white text-xs sm:text-sm font-bold hover:bg-[#1a3763] disabled:opacity-60 transition shadow-sm"
+                  >
+                    {loadingMore ? 'Loading archive...' : 'Load Older Stories'}
+                  </button>
+                  {archiveTotal > 0 && (
+                    <span className="text-[11px] text-slate-500">
+                      Showing {stories.length} of {archiveTotal} archived stories (past 365 days)
+                    </span>
+                  )}
                 </div>
               )}
 

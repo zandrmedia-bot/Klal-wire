@@ -15,7 +15,7 @@ import time
 import urllib.request
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
@@ -42,6 +42,72 @@ from pydantic import BaseModel, Field
 DB_PATH = os.getenv("KLAL_DB_PATH", "klal_wire.db")
 IMG_DIR = os.getenv("KLAL_IMG_DIR", "generated_images")
 POLL_SECONDS = 60
+PING_SECONDS = 600  # 10-minute self-ping keep-alive
+RETENTION_DAYS = 365  # Keep 1 full year of stories
+PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "https://klal-wire.onrender.com").rstrip("/")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+USE_POSTGRES = bool(DATABASE_URL)
+
+
+def _db_connect():
+    if USE_POSTGRES:
+        import psycopg2
+        import psycopg2.extras
+        return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _exec(conn, sql: str, params=()):
+    if USE_POSTGRES:
+        sql = sql.replace("?", "%s")
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur
+    return conn.execute(sql, params)
+
+
+def _upsert_story(conn, row: tuple) -> None:
+    if USE_POSTGRES:
+        _exec(
+            conn,
+            """
+            INSERT INTO stories (id, category, title, summary, paragraphs_json, image, media_json, date_label, read_time, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET
+                category = EXCLUDED.category,
+                title = EXCLUDED.title,
+                summary = EXCLUDED.summary,
+                paragraphs_json = EXCLUDED.paragraphs_json,
+                image = EXCLUDED.image,
+                media_json = EXCLUDED.media_json,
+                date_label = EXCLUDED.date_label,
+                read_time = EXCLUDED.read_time,
+                created_at = EXCLUDED.created_at
+            """,
+            row,
+        )
+    else:
+        _exec(
+            conn,
+            "INSERT OR REPLACE INTO stories (id, category, title, summary, paragraphs_json, image, media_json, date_label, read_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            row,
+        )
+
+
+def _mark_seen(conn, url: str) -> None:
+    if USE_POSTGRES:
+        _exec(conn, "INSERT INTO seen_urls (url) VALUES (?) ON CONFLICT (url) DO NOTHING", (url,))
+    else:
+        _exec(conn, "INSERT OR IGNORE INTO seen_urls (url) VALUES (?)", (url,))
+
+
+def _prune_old_stories(conn) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
+    _exec(conn, "DELETE FROM stories WHERE created_at < ?", (cutoff,))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 ALLOWED_ORIGINS = [
@@ -101,8 +167,10 @@ def is_filtered_post(title: str, url: str, body_text: str = "") -> bool:
 
 def init_db() -> None:
     os.makedirs(IMG_DIR, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("""
+    id_col = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    conn = _db_connect()
+    try:
+        _exec(conn, """
             CREATE TABLE IF NOT EXISTS stories (
                 id TEXT PRIMARY KEY,
                 category TEXT NOT NULL,
@@ -116,12 +184,14 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             )
         """)
-        try:
-            conn.execute("ALTER TABLE stories ADD COLUMN media_json TEXT NOT NULL DEFAULT '{}'")
-        except sqlite3.OperationalError:
-            pass
-        conn.execute("CREATE TABLE IF NOT EXISTS seen_urls (url TEXT PRIMARY KEY)")
-        conn.execute("""
+        if not USE_POSTGRES:
+            try:
+                _exec(conn, "ALTER TABLE stories ADD COLUMN media_json TEXT NOT NULL DEFAULT '{}'")
+            except sqlite3.OperationalError:
+                pass
+        _exec(conn, "CREATE INDEX IF NOT EXISTS idx_stories_created_at ON stories (created_at DESC)")
+        _exec(conn, "CREATE TABLE IF NOT EXISTS seen_urls (url TEXT PRIMARY KEY)")
+        _exec(conn, """
             DELETE FROM stories
             WHERE LOWER(title) LIKE '%nichum aveilim%'
                OR LOWER(title) LIKE '%tehilim%'
@@ -129,9 +199,9 @@ def init_db() -> None:
                OR LOWER(title) LIKE '%live blog%'
                OR LOWER(title) LIKE '%real-time updates%'
         """)
-        conn.execute("""
+        _exec(conn, f"""
             CREATE TABLE IF NOT EXISTS ad_inquiries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 name TEXT NOT NULL,
                 business TEXT NOT NULL,
                 email TEXT NOT NULL,
@@ -142,9 +212,9 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             )
         """)
-        conn.execute("""
+        _exec(conn, f"""
             CREATE TABLE IF NOT EXISTS article_suggestions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 author TEXT,
                 category TEXT NOT NULL,
                 source TEXT,
@@ -153,7 +223,10 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             )
         """)
-
+        _prune_old_stories(conn)
+        conn.commit()
+    finally:
+        conn.close()
 
 def _is_safe_public_url(url: str) -> bool:
     try:
@@ -390,18 +463,22 @@ def _save_english_fallback(conn, batch: list[dict], now: str) -> int:
             paras[0] = f"{p['source_name']} reports: {paras[0]}"
         summary = p["summary"] or paras[0][:240]
         read_mins = max(1, min(6, len(" ".join(paras).split()) // 160))
-        conn.execute(
-            "INSERT OR REPLACE INTO stories (id, category, title, summary, paragraphs_json, image, media_json, date_label, read_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        _upsert_story(
+            conn,
             (sid, cat, p["title"], summary, json.dumps(paras), img, json.dumps(p["media"]), "Just Now", f"{read_mins} min read", now),
         )
-        conn.execute("INSERT OR IGNORE INTO seen_urls VALUES (?)", (p["url"],))
+        _mark_seen(conn, p["url"])
         saved += 1
     return saved
 
 
 async def run_scrape_once() -> int:
-    with sqlite3.connect(DB_PATH) as conn:
-        seen = {r[0] for r in conn.execute("SELECT url FROM seen_urls").fetchall()}
+    conn = _db_connect()
+    try:
+        rows = _exec(conn, "SELECT url FROM seen_urls").fetchall()
+        seen = {r["url"] if isinstance(r, dict) or isinstance(r, sqlite3.Row) else r[0] for r in rows}
+    finally:
+        conn.close()
 
     new_posts = []
     for src in SOURCES:
@@ -492,22 +569,27 @@ async def run_scrape_once() -> int:
                         continue
                     SCRAPE_STATUS["error"] = str(exc)
                     print(f"[GEMINI BATCH WARN] {exc}")
-                    with sqlite3.connect(DB_PATH) as conn:
+                    conn = _db_connect()
+                    try:
                         saved_count += _save_english_fallback(conn, batch, now)
+                        conn.commit()
+                    finally:
+                        conn.close()
                     resp = None
                     break
 
             if resp is not None:
                 try:
                     items = json.loads(resp.text.strip())
-                    with sqlite3.connect(DB_PATH) as conn:
+                    conn = _db_connect()
+                    try:
                         for it in items:
                             media_obj = it.get("media") if isinstance(it.get("media"), dict) else {"images": [], "videos": []}
                             img = it.get("image") or (media_obj.get("images") or [""])[0] or await asyncio.to_thread(
                                 generate_missing_image, client, it["title"], it.get("category", "World & US")
                             ) or fallback_category_image(it.get("category", "World & US"))
-                            conn.execute(
-                                "INSERT OR REPLACE INTO stories (id, category, title, summary, paragraphs_json, image, media_json, date_label, read_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            _upsert_story(
+                                conn,
                                 (
                                     it["id"],
                                     it.get("category", "World & US"),
@@ -523,14 +605,33 @@ async def run_scrape_once() -> int:
                             )
                             saved_count += 1
                         for p in batch:
-                            conn.execute("INSERT OR IGNORE INTO seen_urls VALUES (?)", (p["url"],))
+                            _mark_seen(conn, p["url"])
+                        conn.commit()
+                    finally:
+                        conn.close()
                 except Exception as exc:
                     SCRAPE_STATUS["error"] = str(exc)
-                    with sqlite3.connect(DB_PATH) as conn:
+                    conn = _db_connect()
+                    try:
                         saved_count += _save_english_fallback(conn, batch, now)
+                        conn.commit()
+                    finally:
+                        conn.close()
     else:
-        with sqlite3.connect(DB_PATH) as conn:
+        conn = _db_connect()
+        try:
             saved_count += _save_english_fallback(conn, new_posts, now)
+            conn.commit()
+        finally:
+            conn.close()
+
+    # Keep 365-day rolling archive
+    conn = _db_connect()
+    try:
+        _prune_old_stories(conn)
+        conn.commit()
+    finally:
+        conn.close()
 
     SCRAPE_STATUS["saved"] = saved_count
     print(f"[SCRAPER] Fetched {len(new_posts)} new posts, saved {saved_count} stories.")
@@ -548,11 +649,24 @@ async def scrape_loop() -> None:
 
 
 @asynccontextmanager
+async def keepalive_ping_loop() -> None:
+    target = f"{PUBLIC_URL}/api/health"
+    while True:
+        await asyncio.sleep(PING_SECONDS)
+        try:
+            await asyncio.to_thread(fetch_bytes, target, 15)
+            print(f"[KEEPALIVE] Pinged {target}")
+        except Exception as exc:
+            print(f"[KEEPALIVE WARN] {exc}")
+
+
 async def lifespan(_app: FastAPI):
     init_db()
-    task = asyncio.create_task(scrape_loop())
+    scrape_task = asyncio.create_task(scrape_loop())
+    ping_task = asyncio.create_task(keepalive_ping_loop())
     yield
-    task.cancel()
+    scrape_task.cancel()
+    ping_task.cancel()
 
 
 app = FastAPI(title="The Klal Wire API", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -596,11 +710,18 @@ class AdInquiryIn(BaseModel):
 
 @app.get("/api/health")
 def health():
-    with sqlite3.connect(DB_PATH) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM stories").fetchone()[0]
+    conn = _db_connect()
+    try:
+        row = _exec(conn, "SELECT COUNT(*) AS cnt FROM stories").fetchone()
+        count = row["cnt"] if isinstance(row, (dict, sqlite3.Row)) else row[0]
+    finally:
+        conn.close()
     return {
         "status": "ok",
+        "storage": "postgres" if USE_POSTGRES else "sqlite",
+        "retention_days": RETENTION_DAYS,
         "poll_seconds": POLL_SECONDS,
+        "auto_ping_seconds": PING_SECONDS,
         "sources_monitored": len(SOURCES),
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "story_count": count,
@@ -618,16 +739,37 @@ async def scrape_now(request: Request, x_admin_token: str = Header(default="")):
 
 
 @app.get("/api/stories")
-def get_stories(category: str = Query("All", max_length=60), q: str = Query("", max_length=120)):
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM stories ORDER BY created_at DESC LIMIT 120").fetchall()
+def get_stories(
+    category: str = Query("All", max_length=60),
+    q: str = Query("", max_length=120),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    where_parts = []
+    params = []
+    if category != "All":
+        where_parts.append("category = ?")
+        params.append(category)
+    if q.strip():
+        like = f"%{q.strip().lower()}%"
+        where_parts.append("(LOWER(title) LIKE ? OR LOWER(summary) LIKE ?)")
+        params.extend([like, like])
+    where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+
+    conn = _db_connect()
+    try:
+        total_row = _exec(conn, f"SELECT COUNT(*) AS cnt FROM stories {where_sql}", tuple(params)).fetchone()
+        total = total_row["cnt"] if isinstance(total_row, (dict, sqlite3.Row)) else total_row[0]
+        rows = _exec(
+            conn,
+            f"SELECT * FROM stories {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            tuple(params + [limit, offset]),
+        ).fetchall()
+    finally:
+        conn.close()
+
     out = []
     for r in rows:
-        if category != "All" and r["category"] != category:
-            continue
-        if q and q.lower() not in (r["title"] + " " + r["summary"]).lower():
-            continue
         media = {}
         try:
             media = json.loads(r["media_json"]) if r["media_json"] else {}
@@ -643,19 +785,32 @@ def get_stories(category: str = Query("All", max_length=60), q: str = Query("", 
             "media": media,
             "date": r["date_label"],
             "readTime": r["read_time"],
+            "createdAt": r["created_at"],
         })
-    return {"stories": out}
+    return {
+        "stories": out,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": (offset + len(out)) < total,
+        "storage": "postgres" if USE_POSTGRES else "sqlite",
+    }
 
 
 @app.post("/api/suggestions")
 def create_suggestion(payload: SuggestionIn, request: Request):
     _check_rate_limit(request.client.host if request.client else "unknown", max_requests=5, window_seconds=300)
     now = datetime.now(timezone.utc).isoformat()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
+    conn = _db_connect()
+    try:
+        _exec(
+            conn,
             "INSERT INTO article_suggestions (author, category, source, headline, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (payload.author, payload.category, payload.source, payload.headline, payload.details, now),
         )
+        conn.commit()
+    finally:
+        conn.close()
     return {"status": "received"}
 
 
@@ -663,11 +818,16 @@ def create_suggestion(payload: SuggestionIn, request: Request):
 def create_ad_inquiry(payload: AdInquiryIn, request: Request):
     _check_rate_limit(request.client.host if request.client else "unknown", max_requests=5, window_seconds=300)
     now = datetime.now(timezone.utc).isoformat()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
+    conn = _db_connect()
+    try:
+        _exec(
+            conn,
             "INSERT INTO ad_inquiries (name, business, email, phone, space, duration, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (payload.name, payload.business, payload.email, payload.phone, payload.space, payload.duration, payload.notes, now),
         )
+        conn.commit()
+    finally:
+        conn.close()
     return {"status": "received"}
 
 
